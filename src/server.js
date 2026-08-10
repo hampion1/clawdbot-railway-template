@@ -70,6 +70,50 @@ function resolveGatewayToken() {
 const OPENCLAW_GATEWAY_TOKEN = resolveGatewayToken();
 process.env.OPENCLAW_GATEWAY_TOKEN = OPENCLAW_GATEWAY_TOKEN;
 
+// --- Dashboard session cookie ---
+// HTTP Basic auth alone breaks the Control UI: its service worker re-issues
+// same-origin GETs (lazy JS chunks, avatars, ...) and Chrome does not attach
+// cached Basic credentials to service-worker fetches, so every SPA action pops
+// a new sign-in dialog. After one successful Basic auth we set a signed
+// session cookie; cookies ARE attached to service-worker fetches, so
+// subsequent requests authenticate silently.
+const DASHBOARD_COOKIE = "openclaw_dash";
+
+function dashboardCookieValue() {
+  if (!SETUP_PASSWORD) return null;
+  return crypto
+    .createHmac("sha256", OPENCLAW_GATEWAY_TOKEN || "openclaw")
+    .update(`dashboard:${SETUP_PASSWORD}`)
+    .digest("hex");
+}
+
+function hasValidDashboardCookie(req) {
+  const expected = dashboardCookieValue();
+  if (!expected) return false;
+  for (const part of String(req.headers?.cookie || "").split(";")) {
+    const idx = part.indexOf("=");
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() !== DASHBOARD_COOKIE) continue;
+    const value = part.slice(idx + 1).trim();
+    if (
+      value.length === expected.length &&
+      crypto.timingSafeEqual(Buffer.from(value), Buffer.from(expected))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function setDashboardCookie(res) {
+  const value = dashboardCookieValue();
+  if (!value) return;
+  res.append(
+    "Set-Cookie",
+    `${DASHBOARD_COOKIE}=${value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${30 * 24 * 60 * 60}`,
+  );
+}
+
 // Where the gateway will listen internally (we proxy to it).
 const INTERNAL_GATEWAY_PORT = Number.parseInt(process.env.INTERNAL_GATEWAY_PORT ?? "18789", 10);
 const INTERNAL_GATEWAY_HOST = process.env.INTERNAL_GATEWAY_HOST ?? "127.0.0.1";
@@ -279,6 +323,8 @@ function requireSetupAuth(req, res, next) {
       .send("SETUP_PASSWORD is not set. Set it in Railway Variables before using /setup.");
   }
 
+  if (hasValidDashboardCookie(req)) return next();
+
   const header = req.headers.authorization || "";
   const [scheme, encoded] = header.split(" ");
   if (scheme !== "Basic" || !encoded) {
@@ -292,6 +338,7 @@ function requireSetupAuth(req, res, next) {
     res.set("WWW-Authenticate", 'Basic realm="OpenClaw Setup"');
     return res.status(401).send("Invalid password");
   }
+  setDashboardCookie(res);
   return next();
 }
 
@@ -1335,6 +1382,7 @@ function requireDashboardAuth(req, res, next) {
   if (req.path === "/healthz" || req.path === "/setup/healthz") return next();
   if (req.path.startsWith("/hooks")) return next(); // allow OpenClaw webhook endpoints to bypass dashboard auth
   if (!SETUP_PASSWORD) return next(); // no password configured → open
+  if (hasValidDashboardCookie(req)) return next();
   const header = req.headers.authorization || "";
   const [scheme, encoded] = header.split(" ");
   if (scheme !== "Basic" || !encoded) {
@@ -1348,6 +1396,7 @@ function requireDashboardAuth(req, res, next) {
     res.set("WWW-Authenticate", 'Basic realm="OpenClaw Dashboard"');
     return res.status(401).send("Invalid password");
   }
+  setDashboardCookie(res);
   return next();
 }
 
@@ -1356,7 +1405,11 @@ function requireDashboardAuth(req, res, next) {
 // cannot set custom Authorization headers for WebSocket connections, so we inject
 // the token into proxied requests at the wrapper level.
 function attachGatewayAuthHeader(req) {
-  if (!req?.headers?.authorization && OPENCLAW_GATEWAY_TOKEN) {
+  if (!OPENCLAW_GATEWAY_TOKEN || !req?.headers) return;
+  const header = req.headers.authorization;
+  // Replace absent auth or the browser's dashboard Basic credentials with the
+  // gateway bearer token; pass through explicit Bearer tokens from API clients.
+  if (!header || /^Basic /i.test(header)) {
     req.headers.authorization = `Bearer ${OPENCLAW_GATEWAY_TOKEN}`;
   }
 }
